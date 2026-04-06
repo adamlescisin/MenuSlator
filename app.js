@@ -194,14 +194,23 @@ async function identifyAndDisplay(base64) {
   try {
     const dishData = await callClaudeVision(base64, anthropicKey);
 
-    if (!dishData) throw new Error('No response');
+    if (!dishData) {
+      // Claude returned something we couldn't parse — reset so next tick retries
+      lastFrameData = null;
+      showToast('⚠️', 'Unexpected response', 'Couldn\'t parse the dish data. Will retry.', 3000);
+      return;
+    }
 
     if (!dishData.found) {
+      // Reset lastFrameData so the same frame can be retried after a moment
+      lastFrameData = null;
+      lastDishKey = '';
       if (dishData.unknown) {
         const text = dishData.original_text || 'this item';
-        showToast('🍽️', 'Couldn\'t identify this dish', `"${text}" wasn't recognized. Try pointing at a clearer menu text.`, 4000);
+        showToast('🍽️', 'Couldn\'t identify this dish', `"${text}" wasn't recognized. Try a clearer angle or closer view.`, 4000);
+      } else {
+        showToast('🔍', 'No menu item detected', 'Point the camera directly at a dish name on the menu.', 3000);
       }
-      lastDishKey = '';
       return;
     }
 
@@ -210,20 +219,28 @@ async function identifyAndDisplay(base64) {
     if (dishKey === lastDishKey) return;
     lastDishKey = dishKey;
 
-    // Fetch images in parallel
+    // Fetch images
     const images = await fetchImages(dishData.search_query || dishData.dish_name, unsplashKey);
 
     showOverlay(dishData, images);
 
   } catch (err) {
     console.error('Identify error:', err);
+    // Reset so next tick can retry without needing camera movement
+    lastFrameData = null;
+    lastDishKey = '';
+
     if (err.status === 401) {
       showToast('🔑', 'Invalid API key', 'Check your Anthropic API key in Settings.', 5000);
       stopScanning();
     } else if (err.status === 429) {
       showToast('⏳', 'Rate limited', 'Too many requests — slowing down.', 3000);
-    } else if (!overlayOpen) {
-      // Silently ignore transient errors while scanning
+    } else if (err.status >= 500) {
+      showToast('🌐', 'API error', `Server returned ${err.status}. Will retry.`, 3000);
+    } else if (err.name === 'TypeError') {
+      showToast('📡', 'Network error', 'Check your internet connection.', 4000);
+    } else {
+      showToast('⚠️', 'Something went wrong', err.message || 'Unknown error. Will retry.', 3000);
     }
   } finally {
     isQuerying = false;
@@ -287,14 +304,23 @@ Respond with ONLY valid JSON — no markdown, no prose.`;
   const data = await resp.json();
   const raw  = data.content?.[0]?.text?.trim() ?? '';
 
+  // Try direct parse first
+  try { return JSON.parse(raw); } catch {}
+
+  // Strip markdown code fences and retry
   try {
-    // Strip possible markdown code fences
-    const json = raw.replace(/^```json?\s*/i, '').replace(/\s*```$/, '');
-    return JSON.parse(json);
-  } catch {
-    console.warn('Claude returned non-JSON:', raw);
-    return null;
-  }
+    const stripped = raw.replace(/^```json?\s*/i, '').replace(/\s*```$/i, '').trim();
+    return JSON.parse(stripped);
+  } catch {}
+
+  // Extract first {...} block from any surrounding prose
+  try {
+    const match = raw.match(/\{[\s\S]*\}/);
+    if (match) return JSON.parse(match[0]);
+  } catch {}
+
+  console.warn('Claude returned non-JSON:', raw);
+  return null;
 }
 
 // ── Unsplash images ───────────────────────────────────
