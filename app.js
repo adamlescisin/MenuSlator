@@ -1,0 +1,541 @@
+/**
+ * MenuSlator — camera-based menu scanner PWA
+ * Uses Claude Haiku vision for dish identification + Unsplash for photos
+ */
+
+// ── Config ──────────────────────────────────────────
+const DEFAULT_SCAN_INTERVAL = 3000;   // ms between scans
+const PIXEL_DIFF_THRESHOLD  = 0.12;   // 12% frame change = new content
+const SAMPLE_SIZE           = 32;     // grid samples per axis for diff check
+const IMAGES_TO_SHOW        = 4;      // max gallery images
+
+// ── State ────────────────────────────────────────────
+let stream        = null;
+let scanTimer     = null;
+let lastFrameData = null;
+let lastDishKey   = '';   // prevent re-triggering same dish
+let isQuerying    = false;
+let overlayOpen   = false;
+
+// ── DOM shortcuts ─────────────────────────────────────
+const $ = id => document.getElementById(id);
+
+const els = {
+  cameraFeed:      $('camera-feed'),
+  scanCanvas:      $('scan-canvas'),
+  scanLine:        document.querySelector('.scan-line'),
+  hintText:        $('hint-text'),
+  scanPulse:       $('scan-pulse'),
+  dishOverlay:     $('dish-overlay'),
+  overlayBackdrop: $('overlay-backdrop'),
+  overlaySheet:    $('overlay-sheet'),
+  closeOverlay:    $('close-overlay'),
+  detectedText:    $('detected-text-display'),
+  dishName:        $('dish-name'),
+  dishMeta:        $('dish-meta'),
+  imageGallery:    $('image-gallery'),
+  dishDescription: $('dish-description'),
+  dishExtras:      $('dish-extras'),
+  loadingIndicator:$('loading-indicator'),
+  toastArea:       $('toast-area'),
+  permissionScreen:$('permission-screen'),
+  retryCameraBtn:  $('retry-camera-btn'),
+  settingsBtn:     $('settings-btn'),
+  settingsPanel:   $('settings-panel'),
+  settingsBackdrop:$('settings-backdrop'),
+  closeSettingsBtn:$('close-settings-btn'),
+  anthropicKeyInput:$('anthropic-key-input'),
+  unsplashKeyInput: $('unsplash-key-input'),
+  scanIntervalInput:$('scan-interval-input'),
+  saveSettingsBtn:  $('save-settings-btn'),
+  settingsStatus:   $('settings-status'),
+  toggleAnthropicKey:$('toggle-anthropic-key'),
+};
+
+// ── Storage helpers ───────────────────────────────────
+const store = {
+  get: key => localStorage.getItem(key) ?? '',
+  set: (key, val) => localStorage.setItem(key, val),
+};
+
+function getSettings() {
+  return {
+    anthropicKey:  store.get('ms_anthropic_key'),
+    unsplashKey:   store.get('ms_unsplash_key'),
+    scanInterval:  parseInt(store.get('ms_scan_interval') || DEFAULT_SCAN_INTERVAL),
+  };
+}
+
+// ── Camera ────────────────────────────────────────────
+async function startCamera() {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: 'environment' },
+        width:  { ideal: 1280 },
+        height: { ideal: 720 },
+      },
+      audio: false,
+    });
+
+    els.cameraFeed.srcObject = stream;
+    await els.cameraFeed.play();
+
+    els.permissionScreen.classList.add('hidden');
+    startScanning();
+  } catch (err) {
+    console.error('Camera error:', err);
+    els.permissionScreen.classList.remove('hidden');
+  }
+}
+
+function stopCamera() {
+  if (stream) {
+    stream.getTracks().forEach(t => t.stop());
+    stream = null;
+  }
+  stopScanning();
+}
+
+// ── Frame capture & diff ─────────────────────────────
+function captureFrame(width = 640, height = 360) {
+  const canvas = els.scanCanvas;
+  canvas.width  = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(els.cameraFeed, 0, 0, width, height);
+  return canvas;
+}
+
+/** Returns 0–1: how different two frames are (sampled pixel diff). */
+function frameDiff(ctx1, ctx2, w, h) {
+  const step = Math.floor(w / SAMPLE_SIZE);
+  let diff = 0, count = 0;
+  for (let x = 0; x < w; x += step) {
+    for (let y = 0; y < h; y += step) {
+      const p1 = ctx1.getImageData(x, y, 1, 1).data;
+      const p2 = ctx2.getImageData(x, y, 1, 1).data;
+      diff += (Math.abs(p1[0]-p2[0]) + Math.abs(p1[1]-p2[1]) + Math.abs(p1[2]-p2[2])) / 765;
+      count++;
+    }
+  }
+  return count ? diff / count : 0;
+}
+
+// ── Scanning loop ─────────────────────────────────────
+function startScanning() {
+  const { scanInterval } = getSettings();
+  els.scanLine.classList.add('active');
+  setHint('Point at a menu item');
+
+  scanTimer = setInterval(onScanTick, scanInterval);
+  onScanTick(); // immediate first scan
+}
+
+function stopScanning() {
+  clearInterval(scanTimer);
+  scanTimer = null;
+  els.scanLine.classList.remove('active');
+}
+
+async function onScanTick() {
+  if (!stream || isQuerying) return;
+
+  const canvas = captureFrame();
+  const ctx = canvas.getContext('2d');
+
+  // Check if frame has changed enough to warrant re-scan
+  if (lastFrameData) {
+    const diff = frameDiff(ctx, lastFrameData.ctx, canvas.width, canvas.height);
+
+    if (overlayOpen && diff > PIXEL_DIFF_THRESHOLD) {
+      // Camera moved — dismiss overlay and reset
+      closeOverlay();
+      lastDishKey = '';
+      lastFrameData = null;
+      return;
+    }
+
+    if (!overlayOpen && diff < PIXEL_DIFF_THRESHOLD / 2) {
+      // Frame too similar and no overlay — skip this tick
+      return;
+    }
+  }
+
+  // Snapshot current context for next diff
+  const offscreen = document.createElement('canvas');
+  offscreen.width  = canvas.width;
+  offscreen.height = canvas.height;
+  const offCtx = offscreen.getContext('2d');
+  offCtx.drawImage(canvas, 0, 0);
+  lastFrameData = { ctx: offCtx };
+
+  if (overlayOpen) return; // overlay open + frame stable → keep showing
+
+  // Get image as base64 and query Claude
+  const base64 = canvas.toDataURL('image/jpeg', 0.75).split(',')[1];
+  await identifyAndDisplay(base64);
+}
+
+// ── Claude Vision API ─────────────────────────────────
+async function identifyAndDisplay(base64) {
+  const { anthropicKey, unsplashKey } = getSettings();
+
+  if (!anthropicKey) {
+    showToast('🔑', 'API key missing', 'Open Settings and add your Anthropic API key.', 5000);
+    stopScanning();
+    return;
+  }
+
+  isQuerying = true;
+  showLoading(true);
+  setHint('Identifying…');
+
+  try {
+    const dishData = await callClaudeVision(base64, anthropicKey);
+
+    if (!dishData) throw new Error('No response');
+
+    if (!dishData.found) {
+      if (dishData.unknown) {
+        const text = dishData.original_text || 'this item';
+        showToast('🍽️', 'Couldn\'t identify this dish', `"${text}" wasn't recognized. Try pointing at a clearer menu text.`, 4000);
+      }
+      lastDishKey = '';
+      return;
+    }
+
+    // Avoid re-showing same dish back-to-back
+    const dishKey = dishData.dish_name.toLowerCase();
+    if (dishKey === lastDishKey) return;
+    lastDishKey = dishKey;
+
+    // Fetch images in parallel
+    const images = await fetchImages(dishData.search_query || dishData.dish_name, unsplashKey);
+
+    showOverlay(dishData, images);
+
+  } catch (err) {
+    console.error('Identify error:', err);
+    if (err.status === 401) {
+      showToast('🔑', 'Invalid API key', 'Check your Anthropic API key in Settings.', 5000);
+      stopScanning();
+    } else if (err.status === 429) {
+      showToast('⏳', 'Rate limited', 'Too many requests — slowing down.', 3000);
+    } else if (!overlayOpen) {
+      // Silently ignore transient errors while scanning
+    }
+  } finally {
+    isQuerying = false;
+    showLoading(false);
+    setHint(overlayOpen ? 'Move to scan a new item' : 'Point at a menu item');
+  }
+}
+
+async function callClaudeVision(base64, apiKey) {
+  const prompt = `You are analyzing a restaurant menu image. Examine the text and identify a food/dish item.
+
+If you can clearly see a specific dish or food item name (in ANY language), respond ONLY with this JSON:
+{
+  "found": true,
+  "original_text": "exact text as seen in the menu",
+  "dish_name": "English dish name",
+  "cuisine": "e.g. Italian, Japanese, Mexican",
+  "description": "2-3 engaging sentences describing taste, main ingredients, and preparation style",
+  "dietary": ["label1", "label2"],
+  "ingredients": "key ingredients, comma-separated",
+  "search_query": "concise image search query for this dish"
+}
+
+Dietary labels — only include if applicable: Vegetarian, Vegan, Gluten-Free, Spicy, Contains Nuts, Dairy-Free, Contains Seafood, Contains Pork, Halal, Kosher
+
+If the image is blurry, too dark, not a menu, or no food item is visible:
+{"found": false}
+
+If text is visible but you cannot identify it as any known dish:
+{"found": false, "unknown": true, "original_text": "text seen"}
+
+Respond with ONLY valid JSON — no markdown, no prose.`;
+
+  const resp = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'x-api-key':                              apiKey,
+      'anthropic-version':                      '2023-06-01',
+      'anthropic-dangerous-direct-browser-access': 'true',
+      'content-type':                           'application/json',
+    },
+    body: JSON.stringify({
+      model:      'claude-haiku-4-5-20251001',
+      max_tokens: 600,
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: base64 } },
+          { type: 'text',  text: prompt },
+        ],
+      }],
+    }),
+  });
+
+  if (!resp.ok) {
+    const err = new Error(`Claude API ${resp.status}`);
+    err.status = resp.status;
+    throw err;
+  }
+
+  const data = await resp.json();
+  const raw  = data.content?.[0]?.text?.trim() ?? '';
+
+  try {
+    // Strip possible markdown code fences
+    const json = raw.replace(/^```json?\s*/i, '').replace(/\s*```$/, '');
+    return JSON.parse(json);
+  } catch {
+    console.warn('Claude returned non-JSON:', raw);
+    return null;
+  }
+}
+
+// ── Unsplash images ───────────────────────────────────
+async function fetchImages(query, unsplashKey) {
+  if (!unsplashKey) return [];
+
+  try {
+    const url = `https://api.unsplash.com/search/photos?query=${encodeURIComponent(query)}&per_page=${IMAGES_TO_SHOW}&orientation=squarish&content_filter=high`;
+    const resp = await fetch(url, {
+      headers: { Authorization: `Client-ID ${unsplashKey}` },
+    });
+
+    if (!resp.ok) return [];
+    const data = await resp.json();
+    return (data.results ?? []).map(p => ({
+      url:   p.urls?.regular ?? p.urls?.small,
+      thumb: p.urls?.small,
+      alt:   p.alt_description || query,
+      credit: p.user?.name,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+// ── Overlay UI ────────────────────────────────────────
+function showOverlay(dish, images) {
+  overlayOpen = true;
+
+  // Detected text chip
+  els.detectedText.textContent = dish.original_text || dish.dish_name;
+
+  // Dish name
+  els.dishName.textContent = dish.dish_name;
+
+  // Badges
+  els.dishMeta.innerHTML = '';
+  if (dish.cuisine) {
+    els.dishMeta.appendChild(makeBadge(dish.cuisine, 'badge-cuisine'));
+  }
+  if (Array.isArray(dish.dietary)) {
+    dish.dietary.slice(0, 4).forEach(label => {
+      const cls = /spicy/i.test(label) ? 'badge-spicy'
+                : /nut/i.test(label)   ? 'badge-allergen'
+                : 'badge-diet';
+      els.dishMeta.appendChild(makeBadge(label, cls));
+    });
+  }
+
+  // Images
+  els.imageGallery.innerHTML = '';
+  if (images.length > 0) {
+    images.forEach((img, i) => {
+      const wrap = document.createElement('div');
+      wrap.className = 'gallery-img-wrap';
+      wrap.setAttribute('role', 'listitem');
+
+      const el = document.createElement('img');
+      el.className  = 'gallery-img';
+      el.src        = i === 0 ? img.url : img.thumb;  // first image full-res
+      el.alt        = img.alt;
+      el.loading    = 'lazy';
+      el.decoding   = 'async';
+
+      wrap.appendChild(el);
+      els.imageGallery.appendChild(wrap);
+    });
+  } else {
+    // Emoji placeholder when no images available
+    const placeholder = document.createElement('div');
+    placeholder.className = 'gallery-img-placeholder';
+    placeholder.textContent = '🍽️';
+    els.imageGallery.appendChild(placeholder);
+  }
+
+  // Description
+  els.dishDescription.textContent = dish.description || '';
+
+  // Extras
+  els.dishExtras.innerHTML = '';
+  if (dish.ingredients) {
+    els.dishExtras.appendChild(makeExtraRow('Ingredients', dish.ingredients));
+  }
+
+  // Show sheet
+  els.dishOverlay.classList.remove('hidden');
+  setHint('Move camera to scan a new item');
+
+  // Reset scroll
+  requestAnimationFrame(() => {
+    els.overlaySheet.querySelector('.overlay-scroll')?.scrollTo(0, 0);
+  });
+}
+
+function closeOverlay() {
+  if (!overlayOpen) return;
+  overlayOpen = false;
+  els.dishOverlay.classList.add('hidden');
+  lastDishKey = '';
+  setHint('Point at a menu item');
+}
+
+function makeBadge(label, cls) {
+  const span = document.createElement('span');
+  span.className = `badge ${cls}`;
+  span.textContent = label;
+  return span;
+}
+
+function makeExtraRow(label, value) {
+  const div = document.createElement('div');
+  div.className = 'extra-row';
+  div.innerHTML = `<span class="extra-label">${label}</span><span class="extra-value">${value}</span>`;
+  return div;
+}
+
+// ── Toast ─────────────────────────────────────────────
+function showToast(icon, title, body, duration = 3500) {
+  const toast = document.createElement('div');
+  toast.className = 'toast';
+  toast.innerHTML = `
+    <span class="toast-icon">${icon}</span>
+    <div class="toast-body">
+      <strong>${title}</strong>
+      <p>${body}</p>
+    </div>`;
+
+  els.toastArea.appendChild(toast);
+
+  setTimeout(() => {
+    toast.classList.add('toast-exit');
+    toast.addEventListener('animationend', () => toast.remove(), { once: true });
+  }, duration);
+}
+
+// ── Loading ───────────────────────────────────────────
+function showLoading(show) {
+  els.loadingIndicator.classList.toggle('hidden', !show);
+  els.scanPulse.classList.toggle('hidden', !show);
+}
+
+function setHint(text) {
+  els.hintText.textContent = text;
+}
+
+// ── Settings ──────────────────────────────────────────
+function openSettings() {
+  const s = getSettings();
+  els.anthropicKeyInput.value  = s.anthropicKey;
+  els.unsplashKeyInput.value   = s.unsplashKey;
+  els.scanIntervalInput.value  = String(s.scanInterval);
+  els.settingsStatus.textContent = '';
+  els.settingsPanel.classList.remove('hidden');
+}
+
+function closeSettings() {
+  els.settingsPanel.classList.add('hidden');
+}
+
+function saveSettings() {
+  const ak = els.anthropicKeyInput.value.trim();
+  const uk = els.unsplashKeyInput.value.trim();
+  const si = els.scanIntervalInput.value;
+
+  store.set('ms_anthropic_key',   ak);
+  store.set('ms_unsplash_key',    uk);
+  store.set('ms_scan_interval',   si);
+
+  els.settingsStatus.textContent = '✓ Saved';
+  setTimeout(() => {
+    els.settingsStatus.textContent = '';
+    closeSettings();
+    // Restart scanning with new interval
+    stopScanning();
+    startScanning();
+  }, 800);
+}
+
+// ── Event listeners ───────────────────────────────────
+function bindEvents() {
+  // Overlay close
+  els.closeOverlay.addEventListener('click', closeOverlay);
+  els.overlayBackdrop.addEventListener('click', closeOverlay);
+
+  // Settings
+  els.settingsBtn.addEventListener('click', openSettings);
+  els.closeSettingsBtn.addEventListener('click', closeSettings);
+  els.settingsBackdrop.addEventListener('click', closeSettings);
+  els.saveSettingsBtn.addEventListener('click', saveSettings);
+
+  // Camera retry
+  els.retryCameraBtn.addEventListener('click', startCamera);
+
+  // Toggle API key visibility
+  els.toggleAnthropicKey?.addEventListener('click', () => {
+    const input = els.anthropicKeyInput;
+    input.type = input.type === 'password' ? 'text' : 'password';
+  });
+
+  // Keyboard: Esc to close overlay / settings
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      if (overlayOpen) closeOverlay();
+      else closeSettings();
+    }
+  });
+
+  // Page visibility: pause scanning when hidden
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopScanning();
+    } else if (stream) {
+      startScanning();
+    }
+  });
+
+  // Handle orientation change
+  window.addEventListener('orientationchange', () => {
+    lastFrameData = null; // force fresh diff after rotation
+  });
+}
+
+// ── Service Worker ────────────────────────────────────
+function registerSW() {
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').catch(console.warn);
+  }
+}
+
+// ── Boot ──────────────────────────────────────────────
+async function init() {
+  bindEvents();
+  registerSW();
+
+  // Show settings on first launch if no API key
+  const { anthropicKey } = getSettings();
+  if (!anthropicKey) {
+    setTimeout(openSettings, 600);
+  }
+
+  await startCamera();
+}
+
+init();
