@@ -111,16 +111,16 @@ function captureFrame() {
   if (!video || video.readyState < 2 || video.videoWidth === 0) return null;
 
   const canvas = els.scanCanvas;
-  canvas.width  = 800;
-  canvas.height = 600;
+  canvas.width  = 640;
+  canvas.height = 480;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  ctx.drawImage(video, 0, 0, 800, 600);
+  ctx.drawImage(video, 0, 0, 640, 480);
   return { canvas, ctx };
 }
 
 // ── Frame diff ────────────────────────────────────────
 function frameDiff(ctxA, ctxB) {
-  const w = 800, h = 600, step = Math.floor(w / SAMPLE_SIZE);
+  const w = 640, h = 480, step = Math.floor(w / SAMPLE_SIZE);
   let diff = 0, n = 0;
   for (let x = 0; x < w; x += step) {
     for (let y = 0; y < h; y += step) {
@@ -135,7 +135,7 @@ function frameDiff(ctxA, ctxB) {
 
 function snapshotFrame(ctx) {
   const off = document.createElement('canvas');
-  off.width = 800; off.height = 600;
+  off.width = 640; off.height = 480;
   const offCtx = off.getContext('2d', { willReadFrequently: true });
   offCtx.drawImage(ctx.canvas, 0, 0);
   return offCtx;
@@ -210,7 +210,7 @@ async function scan(frame, isManual) {
   lastFrameSnap = snapshotFrame(frame.ctx);
 
   try {
-    const base64 = frame.canvas.toDataURL('image/jpeg', 0.92).split(',')[1];
+    const base64 = frame.canvas.toDataURL('image/jpeg', 0.80).split(',')[1];
     const dishData = await callClaudeVision(base64, anthropicKey);
 
     console.log('[MS] Claude response:', JSON.stringify(dishData));
@@ -306,9 +306,13 @@ If there is ANY food text visible — even blurry or partial — make your best 
   });
 
   if (!resp.ok) {
-    const body = await resp.text().catch(() => '');
-    console.error('[MS] Claude HTTP error:', resp.status, body);
-    const err = new Error(`Claude API ${resp.status}`);
+    let errMsg = `Claude API ${resp.status}`;
+    try {
+      const body = await resp.json();
+      errMsg = body?.error?.message || JSON.stringify(body);
+    } catch { /* ignore */ }
+    console.error('[MS] Claude HTTP error:', resp.status, errMsg);
+    const err = new Error(errMsg);
     err.status = resp.status;
     throw err;
   }
