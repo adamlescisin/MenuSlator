@@ -139,27 +139,28 @@ body {
   pointer-events: none;
 }
 
+/* Landscape scan bracket — wide & short, suits a menu text line */
 .vf-corner {
   position: absolute;
-  width: 22px;
-  height: 22px;
+  width: 28px;   /* wider arm for a landscape feel */
+  height: 20px;
   border-color: #fff;
   border-style: solid;
   opacity: 0.9;
 }
 
-.vf-tl { top: 28%; left: 15%;  border-width: 2px 0 0 2px; border-radius: 4px 0 0 0; }
-.vf-tr { top: 28%; right: 15%; border-width: 2px 2px 0 0; border-radius: 0 4px 0 0; }
-.vf-bl { bottom: 28%; left: 15%;  border-width: 0 0 2px 2px; border-radius: 0 0 0 4px; }
-.vf-br { bottom: 28%; right: 15%; border-width: 0 2px 2px 0; border-radius: 0 0 4px 0; }
+.vf-tl { top: 40%; left: 5%;  border-width: 2px 0 0 2px; border-radius: 4px 0 0 0; }
+.vf-tr { top: 40%; right: 5%; border-width: 2px 2px 0 0; border-radius: 0 4px 0 0; }
+.vf-bl { bottom: 40%; left: 5%;  border-width: 0 0 2px 2px; border-radius: 0 0 0 4px; }
+.vf-br { bottom: 40%; right: 5%; border-width: 0 2px 2px 0; border-radius: 0 0 4px 0; }
 
 .scan-line {
   position: absolute;
-  left: 15%;
-  right: 15%;
+  left: 5%;
+  right: 5%;
   height: 2px;
   background: linear-gradient(to right, transparent, var(--accent), transparent);
-  top: 28%;
+  top: 40%;
   animation: scanDown 2.5s ease-in-out infinite;
   box-shadow: 0 0 8px var(--accent-glow);
   opacity: 0;
@@ -173,7 +174,7 @@ body {
   0%   { transform: translateY(0);    opacity: 0; }
   10%  { opacity: 1; }
   90%  { opacity: 1; }
-  100% { transform: translateY(calc(44vh - 60px)); opacity: 0; }
+  100% { transform: translateY(20vh); opacity: 0; }
 }
 
 /* ── Camera Hint ──────────────────────────────────── */
@@ -758,7 +759,7 @@ select.field-input option {
 
 /* ── Landscape guard on phone ─────────────────────── */
 @media (orientation: landscape) and (max-height: 500px) {
-  .vf-tl, .vf-tr { top: 10%; }
-  .vf-bl, .vf-br { bottom: 10%; }
+  .vf-tl, .vf-tr { top: 30%; }
+  .vf-bl, .vf-br { bottom: 30%; }
   .camera-hint   { bottom: 14px; }
 }
