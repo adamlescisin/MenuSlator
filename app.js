@@ -4,10 +4,11 @@
  */
 
 // ── Config ──────────────────────────────────────────
-const DEFAULT_SCAN_INTERVAL = 3000;   // ms between scans
-const PIXEL_DIFF_THRESHOLD  = 0.12;   // 12% frame change = new content
-const SAMPLE_SIZE           = 32;     // grid samples per axis for diff check
-const IMAGES_TO_SHOW        = 4;      // max gallery images
+const DEFAULT_SCAN_INTERVAL  = 3000;  // ms between scans
+const NEW_CONTENT_THRESHOLD  = 0.08;  // 8%  frame change → attempt new scan
+const DISMISS_THRESHOLD      = 0.30;  // 30% frame change → dismiss overlay (clear camera move)
+const SAMPLE_SIZE            = 32;    // grid samples per axis for diff check
+const IMAGES_TO_SHOW         = 4;     // max gallery images
 
 // ── State ────────────────────────────────────────────
 let stream        = null;
@@ -98,12 +99,16 @@ function stopCamera() {
 }
 
 // ── Frame capture & diff ─────────────────────────────
-function captureFrame(width = 640, height = 360) {
+function captureFrame(width = 800, height = 600) {
+  const video = els.cameraFeed;
+  // Bail if the video isn't playing yet — avoids sending a black frame to Claude
+  if (video.readyState < 2 || video.videoWidth === 0) return null;
+
   const canvas = els.scanCanvas;
   canvas.width  = width;
   canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  ctx.drawImage(els.cameraFeed, 0, 0, width, height);
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(video, 0, 0, width, height);
   return canvas;
 }
 
@@ -142,21 +147,25 @@ async function onScanTick() {
   if (!stream || isQuerying) return;
 
   const canvas = captureFrame();
-  const ctx = canvas.getContext('2d');
+  if (!canvas) return; // video not ready yet
+
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
   // Check if frame has changed enough to warrant re-scan
   if (lastFrameData) {
     const diff = frameDiff(ctx, lastFrameData.ctx, canvas.width, canvas.height);
 
-    if (overlayOpen && diff > PIXEL_DIFF_THRESHOLD) {
-      // Camera moved — dismiss overlay and reset
+    if (overlayOpen && diff > DISMISS_THRESHOLD) {
+      // Camera clearly moved to something new — dismiss overlay
       closeOverlay();
       lastDishKey = '';
       lastFrameData = null;
       return;
     }
 
-    if (!overlayOpen && diff < PIXEL_DIFF_THRESHOLD / 2) {
+    if (overlayOpen) return; // overlay showing, frame stable — keep displaying
+
+    if (diff < NEW_CONTENT_THRESHOLD) {
       // Frame too similar and no overlay — skip this tick
       return;
     }
@@ -170,10 +179,8 @@ async function onScanTick() {
   offCtx.drawImage(canvas, 0, 0);
   lastFrameData = { ctx: offCtx };
 
-  if (overlayOpen) return; // overlay open + frame stable → keep showing
-
   // Get image as base64 and query Claude
-  const base64 = canvas.toDataURL('image/jpeg', 0.75).split(',')[1];
+  const base64 = canvas.toDataURL('image/jpeg', 0.90).split(',')[1];
   await identifyAndDisplay(base64);
 }
 
@@ -250,29 +257,30 @@ async function identifyAndDisplay(base64) {
 }
 
 async function callClaudeVision(base64, apiKey) {
-  const prompt = `You are analyzing a restaurant menu image. Examine the text and identify a food/dish item.
+  const prompt = `You are a food expert analyzing a restaurant menu photo taken with a phone camera.
 
-If you can clearly see a specific dish or food item name (in ANY language), respond ONLY with this JSON:
+Find ANY food or drink item visible in the image — even if the text is partial, at an angle, or the image isn't perfectly sharp. Make your best identification from whatever is visible.
+
+If you can identify or reasonably guess a food/drink item, respond with ONLY this JSON:
 {
   "found": true,
-  "original_text": "exact text as seen in the menu",
-  "dish_name": "English dish name",
-  "cuisine": "e.g. Italian, Japanese, Mexican",
-  "description": "2-3 engaging sentences describing taste, main ingredients, and preparation style",
-  "dietary": ["label1", "label2"],
-  "ingredients": "key ingredients, comma-separated",
-  "search_query": "concise image search query for this dish"
+  "original_text": "the text you can see (even partial)",
+  "dish_name": "English name of the dish or drink",
+  "cuisine": "cuisine type (e.g. Italian, Japanese, Mexican)",
+  "description": "2-3 engaging sentences about taste, key ingredients, and how it is typically prepared",
+  "dietary": [],
+  "ingredients": "main ingredients, comma-separated",
+  "search_query": "short image search phrase for this dish"
 }
 
-Dietary labels — only include if applicable: Vegetarian, Vegan, Gluten-Free, Spicy, Contains Nuts, Dairy-Free, Contains Seafood, Contains Pork, Halal, Kosher
+Dietary array — add only if clearly applicable: Vegetarian, Vegan, Gluten-Free, Spicy, Contains Nuts, Dairy-Free, Contains Seafood, Halal, Kosher
 
-If the image is blurry, too dark, not a menu, or no food item is visible:
-{"found": false}
+Only return {"found": false} when:
+- The image is completely black or shows nothing recognisable
+- There is clearly NO food-related text anywhere
 
-If text is visible but you cannot identify it as any known dish:
-{"found": false, "unknown": true, "original_text": "text seen"}
-
-Respond with ONLY valid JSON — no markdown, no prose.`;
+For partially visible or ambiguous text, make your best guess and return found: true.
+Respond with ONLY the JSON — no markdown, no explanation.`;
 
   const resp = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
