@@ -139,28 +139,41 @@ body {
   pointer-events: none;
 }
 
-/* Landscape scan bracket — wide & short, suits a menu text line */
+/* Landscape scan bracket — full visible rectangle with corner accents */
 .vf-corner {
   position: absolute;
-  width: 28px;   /* wider arm for a landscape feel */
-  height: 20px;
+  width: 24px;
+  height: 24px;
   border-color: #fff;
   border-style: solid;
-  opacity: 0.9;
+  opacity: 1;
+  z-index: 1;
 }
 
-.vf-tl { top: 40%; left: 5%;  border-width: 2px 0 0 2px; border-radius: 4px 0 0 0; }
-.vf-tr { top: 40%; right: 5%; border-width: 2px 2px 0 0; border-radius: 0 4px 0 0; }
-.vf-bl { bottom: 40%; left: 5%;  border-width: 0 0 2px 2px; border-radius: 0 0 0 4px; }
-.vf-br { bottom: 40%; right: 5%; border-width: 0 2px 2px 0; border-radius: 0 0 4px 0; }
+.vf-tl { top: 38%; left: 4%;  border-width: 3px 0 0 3px; border-radius: 4px 0 0 0; }
+.vf-tr { top: 38%; right: 4%; border-width: 3px 3px 0 0; border-radius: 0 4px 0 0; }
+.vf-bl { bottom: 38%; left: 4%;  border-width: 0 0 3px 3px; border-radius: 0 0 0 4px; }
+.vf-br { bottom: 38%; right: 4%; border-width: 0 3px 3px 0; border-radius: 0 0 4px 0; }
+
+/* Full rectangle connecting the corners — makes the landscape shape unmistakable */
+.vf-rect {
+  position: absolute;
+  top: 38%;
+  left: 4%;
+  right: 4%;
+  bottom: 38%;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 6px;
+  pointer-events: none;
+}
 
 .scan-line {
   position: absolute;
-  left: 5%;
-  right: 5%;
+  left: 4%;
+  right: 4%;
   height: 2px;
   background: linear-gradient(to right, transparent, var(--accent), transparent);
-  top: 40%;
+  top: 38%;
   animation: scanDown 2.5s ease-in-out infinite;
   box-shadow: 0 0 8px var(--accent-glow);
   opacity: 0;

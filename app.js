@@ -80,12 +80,30 @@ async function startCamera() {
     });
 
     els.cameraFeed.srcObject = stream;
-    await els.cameraFeed.play();
+
+    // On iOS Safari, play() resolving does NOT guarantee frames are available.
+    // Wait for the canplay event which fires when actual pixel data exists.
+    await new Promise(resolve => {
+      if (els.cameraFeed.readyState >= 3) {
+        resolve();
+      } else {
+        els.cameraFeed.addEventListener('canplay', resolve, { once: true });
+      }
+      els.cameraFeed.play().catch(() => {}); // trigger load; error handled below
+    });
+
+    // Extra iOS guard: videoWidth can be 0 briefly even after canplay
+    if (els.cameraFeed.videoWidth === 0) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+
+    console.log('[MS] Camera ready — videoWidth:', els.cameraFeed.videoWidth,
+                'readyState:', els.cameraFeed.readyState);
 
     els.permissionScreen.classList.add('hidden');
     startScanning();
   } catch (err) {
-    console.error('Camera error:', err);
+    console.error('[MS] Camera error:', err);
     els.permissionScreen.classList.remove('hidden');
   }
 }
@@ -102,7 +120,10 @@ function stopCamera() {
 function captureFrame(width = 800, height = 600) {
   const video = els.cameraFeed;
   // Bail if the video isn't playing yet — avoids sending a black frame to Claude
-  if (video.readyState < 2 || video.videoWidth === 0) return null;
+  if (video.readyState < 2 || video.videoWidth === 0) {
+    console.warn('[MS] captureFrame: video not ready', video.readyState, video.videoWidth);
+    return null;
+  }
 
   const canvas = els.scanCanvas;
   canvas.width  = width;
@@ -200,6 +221,7 @@ async function identifyAndDisplay(base64) {
 
   try {
     const dishData = await callClaudeVision(base64, anthropicKey);
+    console.log('[MS] Claude response:', JSON.stringify(dishData));
 
     if (!dishData) {
       // Claude returned something we couldn't parse — reset so next tick retries
